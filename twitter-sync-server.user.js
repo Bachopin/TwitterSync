@@ -31,6 +31,7 @@
         syncedTweetIds: new Set(),
         activeDBName: null,
         lastSyncTime: 0,
+        lastCheckedUpdate: 0, // 上次检查时数据库的最新更新时间
         debounceTimer: null,
         lastDBCount: 0,
         totalSynced: 0,
@@ -41,6 +42,18 @@
         syncBookmarked: GM_getValue('syncBookmarked', true),
         syncRetweeted: GM_getValue('syncRetweeted', true),
         syncReplied: GM_getValue('syncReplied', true),
+        // 自动滚动（刷新后不自动恢复，需要手动开启）
+        autoScrollEnabled: false, // 不从 GM_getValue 读取，每次刷新都关闭
+        autoScrollMin: GM_getValue('autoScrollMin', 5), // 最小间隔（秒）
+        autoScrollMax: GM_getValue('autoScrollMax', 12), // 最大间隔（秒）
+        autoScrollTimer: null,
+        // 滚动/休息周期
+        scrollWorkMin: GM_getValue('scrollWorkMin', 3),  // 工作时长最小（分钟）
+        scrollWorkMax: GM_getValue('scrollWorkMax', 8),  // 工作时长最大（分钟）
+        scrollRestMin: GM_getValue('scrollRestMin', 2),  // 休息时长最小（分钟）
+        scrollRestMax: GM_getValue('scrollRestMax', 5),  // 休息时长最大（分钟）
+        isScrollResting: false,
+        scrollCycleTimer: null,
     };
 
     // ==================== 工具函数 ====================
@@ -133,10 +146,16 @@
                     const cursorReq = index.openCursor(null, 'prev');
                     cursorReq.onsuccess = (e) => {
                         const cursor = e.target.result;
-                        resolve(cursor?.value?.twe_private_fields?.updated_at || 0);
+                        const result = cursor?.value?.twe_private_fields?.updated_at || 0;
+                        db.close(); // 关闭连接
+                        resolve(result);
                     };
-                    cursorReq.onerror = () => resolve(0);
+                    cursorReq.onerror = () => {
+                        db.close();
+                        resolve(0);
+                    };
                 } catch (e) {
+                    db.close();
                     resolve(0);
                 }
             };
@@ -180,8 +199,14 @@
             return new Promise((resolve) => {
                 const tx = db.transaction('tweets', 'readonly');
                 const req = tx.objectStore('tweets').count();
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => resolve(0);
+                req.onsuccess = () => {
+                    db.close();
+                    resolve(req.result);
+                };
+                req.onerror = () => {
+                    db.close();
+                    resolve(0);
+                };
             });
         } catch (e) {
             return 0;
@@ -203,10 +228,14 @@
                         results.push(cursor.value);
                         cursor.continue();
                     } else {
+                        db.close();
                         resolve(results);
                     }
                 };
-                cursorReq.onerror = () => reject(cursorReq.error);
+                cursorReq.onerror = () => {
+                    db.close();
+                    reject(cursorReq.error);
+                };
             });
         } catch (e) {
             return [];
@@ -355,14 +384,34 @@
             const recentTweets = await getRecentTweets(state.lastSyncTime);
             const watchedUsers = getWatchedUsers();
 
-            let newTweets = recentTweets
+            // 先提取所有推文数据（用于后续的 user_id 绑定）
+            const allExtracted = recentTweets
                 .filter(t => t.rest_id && !state.syncedTweetIds.has(t.rest_id))
                 .map(t => extractTweetData(t, currentUser))
                 .filter(t => t !== null);
 
+            let newTweets = allExtracted;
+
             // 用 user_id 匹配（更稳定），没有 id 时降级用 handle
             if (watchedUsers.length > 0) {
-                newTweets = newTweets.filter(t => {
+                // 先尝试自动补全 user_id（在过滤前，这样才能匹配到）
+                let needUpdate = false;
+                watchedUsers.forEach(u => {
+                    if (!u.id) {
+                        const matchedTweet = allExtracted.find(t => t.user_handle.toLowerCase() === u.handle);
+                        if (matchedTweet && matchedTweet.user_id) {
+                            u.id = matchedTweet.user_id;
+                            needUpdate = true;
+                            console.log(`[Twitter Sync] 自动绑定 @${u.handle} -> ID: ${u.id}`);
+                        }
+                    }
+                });
+                if (needUpdate) {
+                    setWatchedUsers(watchedUsers);
+                }
+
+                // 然后再过滤
+                newTweets = allExtracted.filter(t => {
                     // 关注用户的推文
                     const isWatchedUser = watchedUsers.some(u => 
                         (u.id && u.id === t.user_id) || (!u.id && u.handle === t.user_handle.toLowerCase())
@@ -375,33 +424,21 @@
                     
                     return isWatchedUser || isLiked || isBookmarked || isRetweeted || isMyReply;
                 });
-                
-                // 自动补全 user_id：如果关注列表里有只有 handle 没有 id 的，从推文中获取
-                let needUpdate = false;
-                watchedUsers.forEach(u => {
-                    if (!u.id) {
-                        const matchedTweet = newTweets.find(t => t.user_handle.toLowerCase() === u.handle);
-                        if (matchedTweet && matchedTweet.user_id) {
-                            u.id = matchedTweet.user_id;
-                            needUpdate = true;
-                            console.log(`[Twitter Sync] 自动绑定 @${u.handle} -> ID: ${u.id}`);
-                        }
-                    }
-                });
-                if (needUpdate) {
-                    setWatchedUsers(watchedUsers);
-                }
             } else {
                 // 没有关注用户，按互动开关过滤
+                // 如果没有任何过滤条件，不同步任何推文（避免意外同步全部）
                 const hasAnyInteractionFilter = state.syncLiked || state.syncBookmarked || state.syncRetweeted || state.syncReplied;
                 if (hasAnyInteractionFilter) {
-                    newTweets = newTweets.filter(t => {
+                    newTweets = allExtracted.filter(t => {
                         const isLiked = state.syncLiked && t.my_favorited;
                         const isBookmarked = state.syncBookmarked && t.my_bookmarked;
                         const isRetweeted = state.syncRetweeted && t.my_retweeted;
                         const isMyReply = state.syncReplied && t.is_my_reply;
                         return isLiked || isBookmarked || isRetweeted || isMyReply;
                     });
+                } else {
+                    // 没有关注用户，也没有互动开关 = 不同步任何推文
+                    newTweets = [];
                 }
             }
 
@@ -442,14 +479,160 @@
         }, CONFIG.debounceDelay);
     }
 
+    // ==================== 自动滚动 ====================
+    function isAtBottom() {
+        // 判断是否滚动到底部（留 100px 余量）
+        return (window.innerHeight + window.scrollY) >= (document.body.scrollHeight - 100);
+    }
+
+    function randomBetween(min, max) {
+        return min + Math.random() * (max - min);
+    }
+
+    function doAutoScroll() {
+        if (!state.autoScrollEnabled || state.isScrollResting) return;
+        
+        // 到底了就停止
+        if (isAtBottom()) {
+            console.log('[Twitter Sync] 已滚动到底部，自动停止');
+            toggleAutoScroll(false);
+            return;
+        }
+        
+        // 10% 概率往回滚一点（模拟回看）
+        if (Math.random() < 0.1) {
+            const backDistance = 100 + Math.random() * 200;
+            window.scrollBy({ top: -backDistance, behavior: 'smooth' });
+        } else {
+            // 正常向下滚动，距离随机 (300-800px)
+            let distance = 300 + Math.random() * 500;
+            // 20% 概率滚更远
+            if (Math.random() < 0.2) {
+                distance *= 1.5 + Math.random() * 0.5;
+            }
+            
+            // 80% smooth，20% auto
+            const behavior = Math.random() < 0.8 ? 'smooth' : 'auto';
+            window.scrollBy({ top: distance, behavior });
+        }
+        
+        // 计算下次滚动时间
+        let nextDelay = randomBetween(state.autoScrollMin * 1000, state.autoScrollMax * 1000);
+        
+        // 15% 概率停顿更久（模拟看内容）
+        if (Math.random() < 0.15) {
+            nextDelay *= 2 + Math.random() * 2;
+        }
+        
+        state.autoScrollTimer = setTimeout(doAutoScroll, nextDelay);
+    }
+
+    function startScrollWork() {
+        if (!state.autoScrollEnabled) return;
+        
+        state.isScrollResting = false;
+        updatePanel();
+        
+        // 开始滚动
+        doAutoScroll();
+        
+        // 设置工作时长后进入休息
+        const workDuration = randomBetween(state.scrollWorkMin * 60 * 1000, state.scrollWorkMax * 60 * 1000);
+        console.log(`[Twitter Sync] 开始滚动，持续 ${Math.round(workDuration / 60000)} 分钟`);
+        
+        state.scrollCycleTimer = setTimeout(() => {
+            startScrollRest();
+        }, workDuration);
+    }
+
+    function startScrollRest() {
+        if (!state.autoScrollEnabled) return;
+        
+        state.isScrollResting = true;
+        
+        // 停止滚动
+        if (state.autoScrollTimer) {
+            clearTimeout(state.autoScrollTimer);
+            state.autoScrollTimer = null;
+        }
+        
+        updatePanel();
+        
+        // 设置休息时长后恢复工作
+        const restDuration = randomBetween(state.scrollRestMin * 60 * 1000, state.scrollRestMax * 60 * 1000);
+        console.log(`[Twitter Sync] 休息中，持续 ${Math.round(restDuration / 60000)} 分钟`);
+        
+        state.scrollCycleTimer = setTimeout(() => {
+            startScrollWork();
+        }, restDuration);
+    }
+
+    function toggleAutoScroll(enabled) {
+        state.autoScrollEnabled = enabled;
+        GM_setValue('autoScrollEnabled', enabled);
+        
+        if (enabled) {
+            startScrollWork();
+            console.log('[Twitter Sync] 自动滚动已开启');
+        } else {
+            state.isScrollResting = false;
+            if (state.autoScrollTimer) {
+                clearTimeout(state.autoScrollTimer);
+                state.autoScrollTimer = null;
+            }
+            if (state.scrollCycleTimer) {
+                clearTimeout(state.scrollCycleTimer);
+                state.scrollCycleTimer = null;
+            }
+            console.log('[Twitter Sync] 自动滚动已关闭');
+        }
+        updatePanel();
+    }
+
+    function updateAutoScrollInterval(min, max) {
+        state.autoScrollMin = min;
+        state.autoScrollMax = max;
+        GM_setValue('autoScrollMin', min);
+        GM_setValue('autoScrollMax', max);
+    }
+
+    function updateScrollCycle(workMin, workMax, restMin, restMax) {
+        state.scrollWorkMin = workMin;
+        state.scrollWorkMax = workMax;
+        state.scrollRestMin = restMin;
+        state.scrollRestMax = restMax;
+        GM_setValue('scrollWorkMin', workMin);
+        GM_setValue('scrollWorkMax', workMax);
+        GM_setValue('scrollRestMin', restMin);
+        GM_setValue('scrollRestMax', restMax);
+    }
+
     async function checkForChanges() {
         const currentCount = await getDBCount();
+        const dbName = await detectActiveDB();
+        const latestUpdate = await getDBLastUpdate(dbName);
+        
+        let shouldSync = false;
+        
+        // 数据库数量增加
         if (currentCount > state.lastDBCount) {
-            state.lastDBCount = currentCount;
-            debouncedSync();
-        } else if (currentCount !== state.lastDBCount) {
-            state.lastDBCount = currentCount;
+            console.log(`[Twitter Sync] 检测到新数据: ${currentCount - state.lastDBCount} 条`);
+            shouldSync = true;
         }
+        
+        // 或者有更新的时间戳（说明有新数据写入）
+        if (latestUpdate > state.lastCheckedUpdate) {
+            console.log(`[Twitter Sync] 检测到数据更新`);
+            shouldSync = true;
+        }
+        
+        state.lastDBCount = currentCount;
+        state.lastCheckedUpdate = latestUpdate;
+        
+        if (shouldSync) {
+            debouncedSync();
+        }
+        
         updatePanel();
     }
 
@@ -755,6 +938,38 @@
                         </label>
                     </div>
                 </div>
+                <div class="tws-section">
+                    <div class="tws-section-title">
+                        <span>自动滚动</span>
+                        <span style="display:flex;align-items:center;gap:6px">
+                            <span id="tws-scroll-status" style="font-size:10px;color:#888"></span>
+                            <input type="checkbox" id="tws-auto-scroll" style="width:14px;height:14px;accent-color:#667eea">
+                        </span>
+                    </div>
+                    <div id="tws-scroll-settings" style="margin-top:8px;font-size:12px;color:#888">
+                        <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
+                            <span style="width:50px">间隔</span>
+                            <input type="number" id="tws-scroll-min" min="1" max="60" style="width:40px;background:#2a2a4a;border:1px solid #3a3a5a;border-radius:4px;padding:3px;color:#e0e0e0;text-align:center">
+                            <span>~</span>
+                            <input type="number" id="tws-scroll-max" min="1" max="60" style="width:40px;background:#2a2a4a;border:1px solid #3a3a5a;border-radius:4px;padding:3px;color:#e0e0e0;text-align:center">
+                            <span>秒</span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px;margin-bottom:6px">
+                            <span style="width:50px">工作</span>
+                            <input type="number" id="tws-work-min" min="1" max="60" style="width:40px;background:#2a2a4a;border:1px solid #3a3a5a;border-radius:4px;padding:3px;color:#e0e0e0;text-align:center">
+                            <span>~</span>
+                            <input type="number" id="tws-work-max" min="1" max="60" style="width:40px;background:#2a2a4a;border:1px solid #3a3a5a;border-radius:4px;padding:3px;color:#e0e0e0;text-align:center">
+                            <span>分钟</span>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px">
+                            <span style="width:50px">休息</span>
+                            <input type="number" id="tws-rest-min" min="1" max="60" style="width:40px;background:#2a2a4a;border:1px solid #3a3a5a;border-radius:4px;padding:3px;color:#e0e0e0;text-align:center">
+                            <span>~</span>
+                            <input type="number" id="tws-rest-max" min="1" max="60" style="width:40px;background:#2a2a4a;border:1px solid #3a3a5a;border-radius:4px;padding:3px;color:#e0e0e0;text-align:center">
+                            <span>分钟</span>
+                        </div>
+                    </div>
+                </div>
                 <div id="tws-error-box"></div>
                 <button class="tws-btn tws-btn-danger" id="tws-clear">清空同步记录</button>
             </div>
@@ -802,9 +1017,54 @@
                 GM_setValue(`sync${type}`, e.target.checked);
             };
         });
+
+        // 自动滚动开关
+        document.getElementById('tws-auto-scroll').onclick = (e) => {
+            toggleAutoScroll(e.target.checked);
+        };
+
+        // 滚动间隔设置
+        const scrollMinInput = document.getElementById('tws-scroll-min');
+        const scrollMaxInput = document.getElementById('tws-scroll-max');
+        
+        scrollMinInput.onchange = () => {
+            let min = parseInt(scrollMinInput.value) || 5;
+            let max = parseInt(scrollMaxInput.value) || 12;
+            if (min > max) max = min;
+            scrollMinInput.value = min;
+            scrollMaxInput.value = max;
+            updateAutoScrollInterval(min, max);
+        };
+        
+        scrollMaxInput.onchange = () => {
+            let min = parseInt(scrollMinInput.value) || 5;
+            let max = parseInt(scrollMaxInput.value) || 12;
+            if (max < min) min = max;
+            scrollMinInput.value = min;
+            scrollMaxInput.value = max;
+            updateAutoScrollInterval(min, max);
+        };
+
+        // 工作/休息周期设置
+        const cycleInputs = ['work-min', 'work-max', 'rest-min', 'rest-max'];
+        cycleInputs.forEach(id => {
+            document.getElementById(`tws-${id}`).onchange = () => {
+                let workMin = parseInt(document.getElementById('tws-work-min').value) || 3;
+                let workMax = parseInt(document.getElementById('tws-work-max').value) || 8;
+                let restMin = parseInt(document.getElementById('tws-rest-min').value) || 2;
+                let restMax = parseInt(document.getElementById('tws-rest-max').value) || 5;
+                if (workMin > workMax) workMax = workMin;
+                if (restMin > restMax) restMax = restMin;
+                document.getElementById('tws-work-min').value = workMin;
+                document.getElementById('tws-work-max').value = workMax;
+                document.getElementById('tws-rest-min').value = restMin;
+                document.getElementById('tws-rest-max').value = restMax;
+                updateScrollCycle(workMin, workMax, restMin, restMax);
+            };
+        });
     }
 
-    let sessionSynced = 0;
+    let sessionSyncedStart = 0; // 启动时的已同步数
     function updatePanel() {
         const panel = document.getElementById('tws-panel');
         if (!panel) return;
@@ -825,7 +1085,7 @@
 
         document.getElementById('tws-db-count').textContent = `${state.lastDBCount} 条`;
         document.getElementById('tws-synced-count').textContent = `${state.syncedTweetIds.size} 条`;
-        document.getElementById('tws-session-count').textContent = `${state.totalSynced - (sessionSynced || (sessionSynced = state.totalSynced - state.syncedTweetIds.size + state.syncedTweetIds.size))} 条`;
+        document.getElementById('tws-session-count').textContent = `${state.totalSynced - sessionSyncedStart} 条`;
         
         // 简化：本次会话就用 totalSynced 减去启动时的值
         const users = getWatchedUsers();
@@ -849,6 +1109,24 @@
         document.getElementById('tws-sync-bookmarked').checked = state.syncBookmarked;
         document.getElementById('tws-sync-retweeted').checked = state.syncRetweeted;
         document.getElementById('tws-sync-replied').checked = state.syncReplied;
+
+        // 自动滚动状态
+        document.getElementById('tws-auto-scroll').checked = state.autoScrollEnabled;
+        document.getElementById('tws-scroll-min').value = state.autoScrollMin;
+        document.getElementById('tws-scroll-max').value = state.autoScrollMax;
+        document.getElementById('tws-work-min').value = state.scrollWorkMin;
+        document.getElementById('tws-work-max').value = state.scrollWorkMax;
+        document.getElementById('tws-rest-min').value = state.scrollRestMin;
+        document.getElementById('tws-rest-max').value = state.scrollRestMax;
+        
+        // 显示当前状态
+        const statusEl = document.getElementById('tws-scroll-status');
+        if (state.autoScrollEnabled) {
+            statusEl.textContent = state.isScrollResting ? '💤 休息中' : '🔄 滚动中';
+            statusEl.style.color = state.isScrollResting ? '#f59e0b' : '#10b981';
+        } else {
+            statusEl.textContent = '';
+        }
     }
 
     // ==================== 初始化 ====================
@@ -859,7 +1137,8 @@
         loadSyncedIds();
         
         state.lastDBCount = await getDBCount();
-        sessionSynced = state.totalSynced;
+        state.lastCheckedUpdate = await getDBLastUpdate(state.activeDBName);
+        sessionSyncedStart = state.totalSynced; // 记录启动时的已同步数
 
         createPanel();
         updatePanel();
